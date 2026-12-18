@@ -1,3 +1,4 @@
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -6,8 +7,9 @@ import '../data/marketplace_repository.dart';
 import '../models.dart';
 
 class AppState extends ChangeNotifier {
-  final MarketplaceRepository _repository =
-      MarketplaceRepository(AppDatabase.instance);
+  final MarketplaceRepository _repository = MarketplaceRepository(
+    AppDatabase.instance,
+  );
 
   AppUser? user;
   List<Car> cars = [];
@@ -53,15 +55,68 @@ class AppState extends ChangeNotifier {
       } else if (current.role == 'seller') {
         purchaseRequests = await _repository.requests(current.id);
       } else {
-        purchaseRequests =
-            await _repository.requests(current.id, asBuyer: true);
+        purchaseRequests = await _repository.requests(
+          current.id,
+          asBuyer: true,
+        );
       }
     }
     notifyListeners();
   }
 
+  // ---------------------------------------------------------------------------
+  // Firebase Authentication helpers
+  // ---------------------------------------------------------------------------
+
+  String _firebaseMessage(FirebaseAuthException e) {
+    switch (e.code) {
+      case 'email-already-in-use':
+        return 'An account with this email already exists.';
+      case 'weak-password':
+        return 'Password is too weak. Use at least 8 characters.';
+      case 'invalid-email':
+        return 'Enter a valid email address.';
+      case 'operation-not-allowed':
+        return 'Email/Password sign-in is not enabled in Firebase. '
+            'Enable it in Authentication > Sign-in method.';
+      case 'network-request-failed':
+        return 'Network error. Check your internet connection.';
+      default:
+        return e.message ?? 'Firebase error: ${e.code}';
+    }
+  }
+
+  /// Makes sure this email/password also exists in Firebase Authentication.
+  /// Used at login so accounts created before Firebase was added get synced.
+  /// It never blocks the login if Firebase is unreachable.
+  Future<void> _syncFirebaseLogin(String email, String password) async {
+    final auth = FirebaseAuth.instance;
+    try {
+      await auth.signInWithEmailAndPassword(
+        email: email.trim(),
+        password: password,
+      );
+    } on FirebaseAuthException catch (e) {
+      if (e.code == 'user-not-found' || e.code == 'invalid-credential') {
+        try {
+          await auth.createUserWithEmailAndPassword(
+            email: email.trim(),
+            password: password,
+          );
+        } on FirebaseAuthException catch (e2) {
+          debugPrint('Firebase sync skipped: ${e2.code}');
+        }
+      } else {
+        debugPrint('Firebase sign-in skipped: ${e.code}');
+      }
+    } catch (e) {
+      debugPrint('Firebase sign-in skipped: $e');
+    }
+  }
+
   Future<void> login(String email, String password, bool remember) async {
     user = await _repository.login(email, password, remember);
+    await _syncFirebaseLogin(email, password);
     await refresh();
   }
 
@@ -73,6 +128,16 @@ class AppState extends ChangeNotifier {
     required String role,
     String? photoPath,
   }) async {
+    // Create the account in Firebase first so it appears in the console.
+    try {
+      await FirebaseAuth.instance.createUserWithEmailAndPassword(
+        email: email.trim(),
+        password: password,
+      );
+    } on FirebaseAuthException catch (e) {
+      throw FormatException(_firebaseMessage(e));
+    }
+
     user = await _repository.register(
       name: name,
       email: email,
@@ -85,6 +150,11 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> logout() async {
+    try {
+      await FirebaseAuth.instance.signOut();
+    } catch (e) {
+      debugPrint('Firebase sign-out failed: $e');
+    }
     await _repository.logout();
     user = null;
     cars = [];
@@ -102,18 +172,17 @@ class AppState extends ChangeNotifier {
     int? minYear,
     int? maxYear,
     bool availableOnly = false,
-  }) =>
-      _repository.cars(
-        query: query,
-        category: category,
-        sort: sort,
-        brand: brand,
-        minPrice: minPrice,
-        maxPrice: maxPrice,
-        minYear: minYear,
-        maxYear: maxYear,
-        availableOnly: availableOnly,
-      );
+  }) => _repository.cars(
+    query: query,
+    category: category,
+    sort: sort,
+    brand: brand,
+    minPrice: minPrice,
+    maxPrice: maxPrice,
+    minYear: minYear,
+    maxYear: maxYear,
+    availableOnly: availableOnly,
+  );
 
   Future<void> toggleFavorite(Car car) async {
     final current = user;
@@ -141,16 +210,23 @@ class AppState extends ChangeNotifier {
   Future<void> deleteCar(int id) async {
     final current = user;
     if (current == null) throw StateError('Sign in to manage listings.');
-    await _repository.deleteCar(id,
-        ownerId: current.id, isAdmin: current.role == 'admin');
+    await _repository.deleteCar(
+      id,
+      ownerId: current.id,
+      isAdmin: current.role == 'admin',
+    );
     await refresh();
   }
 
   Future<void> setCarStatus(int id, String status) async {
     final current = user;
     if (current == null) throw StateError('Sign in to manage listings.');
-    await _repository.setCarStatus(id, status,
-        ownerId: current.id, isAdmin: current.role == 'admin');
+    await _repository.setCarStatus(
+      id,
+      status,
+      ownerId: current.id,
+      isAdmin: current.role == 'admin',
+    );
     await refresh();
   }
 
@@ -192,7 +268,10 @@ class AppState extends ChangeNotifier {
     await refresh();
   }
 
-  Future<void> changePassword(String currentPassword, String newPassword) async {
+  Future<void> changePassword(
+    String currentPassword,
+    String newPassword,
+  ) async {
     final current = user;
     if (current == null) throw StateError('Sign in to change your password.');
     await _repository.changePassword(
@@ -200,5 +279,12 @@ class AppState extends ChangeNotifier {
       currentPassword: currentPassword,
       newPassword: newPassword,
     );
+    // Keep the Firebase password in step with the local one.
+    try {
+      final fbUser = FirebaseAuth.instance.currentUser;
+      if (fbUser != null) await fbUser.updatePassword(newPassword);
+    } catch (e) {
+      debugPrint('Firebase password update skipped: $e');
+    }
   }
 }
